@@ -1,0 +1,12 @@
+{
+  "Variables": {
+    "DATABASE_URL": "mysql://admin:Abdul123@eventrsvp-db.ca1mseeyo4mh.us-east-1.rds.amazonaws.com:3306/eventrsvp?sslaccept=accept_invalid_certs",
+    "JWT_SECRET": "dev-only-insecure-secret-change-me-1234567890",
+    "FRONTEND_URL": "http://localhost:3000,https://d3evdxuslofpf3.cloudfront.net",
+    "VIEWS_TABLE_NAME": "eventrsvp-event-views",
+    "UPLOADS_BUCKET_NAME": "eventrsvp-uploads-dev",
+    "UPLOADS_PUBLIC_BASE_URL": "https://d1e9zkj7ap4vxv.cloudfront.net",
+    "RESEND_API_KEY": "",
+    "EMAIL_FROM": "EventRSVP <onboarding@resend.dev>"
+  }
+}

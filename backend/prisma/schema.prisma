@@ -1,0 +1,94 @@
+// EventRSVP data model (MySQL / Amazon RDS)
+
+generator client {
+  provider      = "prisma-client-js"
+  // "native" = your own machine, for local dev.
+  // "rhel-openssl-3.0.x" = AWS Lambda's Node.js 20.x runtime (Amazon Linux 2023).
+  // Without this, a manually-uploaded Lambda zip fails at runtime with
+  // "Query engine library was not found" because it only has your local OS's engine.
+  binaryTargets = ["native", "rhel-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id             String   @id @default(cuid())
+  name           String
+  email          String   @unique
+  passwordHash   String
+  emailReminders Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  events Event[]
+}
+
+model Event {
+  id           String    @id @default(cuid())
+  slug         String    @unique
+  title        String
+  description  String    @db.Text
+  location     String    @default("")
+  startsAt     DateTime
+  endsAt       DateTime?
+  coverImage   String    @default("") @db.VarChar(500)
+  rsvpDeadline DateTime?
+  maxGuests    Int?
+  allowPlusOne Boolean   @default(true)
+  status       String    @default("active") // active | cancelled
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  organizerId String
+  organizer   User   @relation(fields: [organizerId], references: [id], onDelete: Cascade)
+
+  questions CustomQuestion[]
+  guests    Guest[]
+
+  // Note: view counts are NOT tracked here — they live in DynamoDB (see src/lib/dynamo.ts)
+  // for fast, cheap increment-on-every-pageview without hammering RDS.
+}
+
+model CustomQuestion {
+  id       String  @id @default(cuid())
+  label    String
+  required Boolean @default(false)
+  order    Int     @default(0)
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  answers Answer[]
+}
+
+model Guest {
+  id        String   @id @default(cuid())
+  name      String
+  email     String
+  status    String   @default("yes") // yes | no | maybe | waitlist
+  plusOne   Boolean  @default(false)
+  comment   String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  answers Answer[]
+
+  @@unique([eventId, email])
+}
+
+model Answer {
+  id    String @id @default(cuid())
+  value String @db.Text
+
+  guestId String
+  guest   Guest @relation(fields: [guestId], references: [id], onDelete: Cascade)
+
+  questionId String
+  question   CustomQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+}

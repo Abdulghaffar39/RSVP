@@ -1,0 +1,510 @@
+====================================================================
+EVENTRSVP - 100% MANUAL AWS DEPLOYMENT STEPS (NO CLI DEPLOY TOOLS)
+====================================================================
+This version does NOT use "serverless deploy" or any automation tool.
+Every AWS resource (Lambda, API Gateway, DynamoDB, S3, RDS, CloudFront)
+is created by hand, by clicking through the AWS Console - exactly like
+the tutorial video you watched.
+
+The file backend/serverless.yml still exists in this project from
+earlier - you can ignore it or delete it. It is NOT used anywhere
+in the steps below.
+
+The only things you'll type in a terminal are the ones that have no
+console equivalent: installing packages, building the code, and
+zipping a folder. Everything else is console clicks.
+
+
+--------------------------------------------------------------------
+STEP 0 - BEFORE YOU START
+--------------------------------------------------------------------
+1. Make sure you have an AWS account and can log in to the AWS Console
+   (console.aws.amazon.com)
+2. Install Node.js 20+ on your computer:  node -v   (to check)
+3. Set up a budget alarm so you don't get surprised by charges:
+   - AWS Console -> Billing and Cost Management -> Budgets
+   - Create budget -> "Zero spend budget" (or a small custom amount)
+   - Set alerts at 80% and 100%, add your email
+   - Save
+
+
+--------------------------------------------------------------------
+STEP 1 - CREATE THE MYSQL DATABASE (Amazon RDS)
+--------------------------------------------------------------------
+1. AWS Console -> search "RDS" -> open it -> click "Create database"
+2. Choose "Standard create"
+3. Engine type: MySQL (version 8.0)
+4. Templates: click "Free tier"
+5. Settings:
+     DB instance identifier: eventrsvp-db
+     Master username: admin
+     Master password: (type a strong password - SAVE IT SOMEWHERE SAFE)
+6. Instance configuration: leave the free tier default (db.t3.micro)
+7. Storage: leave default (20 GiB)
+8. Connectivity:
+     Compute resource: "Don't connect to an EC2 compute resource"
+     Virtual private cloud (VPC): default
+     Public access: YES
+     VPC security group: Create new -> name it "eventrsvp-db-sg"
+9. Click "Create database"
+10. Wait 5-10 minutes until status shows "Available"
+11. Click on the database name -> copy the "Endpoint" value shown under
+    "Connectivity & security" (looks like:
+    eventrsvp-db.xxxxxxxxxx.us-east-1.rds.amazonaws.com)
+
+12. Open the security group you created (link is on the same page,
+    under "VPC security groups"):
+    - Click the security group -> "Inbound rules" tab -> "Edit inbound rules"
+    - Add rule: Type = MySQL/Aurora, Port = 3306, Source = Anywhere-IPv4 (0.0.0.0/0)
+      (This is fine for a personal/demo project. For a real production
+      app, restrict this to specific IP ranges later.)
+    - Save rules
+
+NOTE (Free tier): 750 hours/month of db.t3.micro + 20GB storage,
+free for the first 12 months of your AWS account.
+
+NOW CREATE THE TABLES (run locally in a terminal - no console for this):
+--------------------------------------------------------------
+cd backend
+npm install
+
+DATABASE_URL="mysql://admin:YOUR_PASSWORD@YOUR-ENDPOINT-FROM-STEP-11:3306/eventrsvp" npm run db:push
+
+DATABASE_URL="mysql://admin:YOUR_PASSWORD@YOUR-ENDPOINT-FROM-STEP-11:3306/eventrsvp" npm run db:seed
+--------------------------------------------------------------
+(npm run db:seed is optional - adds a demo login: demo@eventrsvp.app / password123)
+
+
+--------------------------------------------------------------------
+STEP 2 - CREATE THE DYNAMODB TABLE (view counters)
+--------------------------------------------------------------------
+1. AWS Console -> search "DynamoDB" -> open it -> click "Create table"
+2. Table name: eventrsvp-event-views
+3. Partition key: eventId   (type: String)
+4. Leave "Sort key" empty
+5. Table settings: choose "Default settings"
+   (this uses On-demand capacity mode - no manual capacity planning needed)
+6. Click "Create table"
+7. Wait until status is "Active"
+8. Click the table name -> note it down, you'll type this exact name
+   into Lambda's environment variables later: eventrsvp-event-views
+
+
+--------------------------------------------------------------------
+STEP 3 - CREATE THE S3 BUCKET (for cover image uploads)
+--------------------------------------------------------------------
+1. AWS Console -> search "S3" -> open it -> click "Create bucket"
+2. Bucket name: eventrsvp-uploads-yourname   (must be globally unique -
+   add your name/random numbers if it says "not available")
+3. Region: same region you used for everything else (e.g. us-east-1)
+4. Block Public Access settings: for now, UNCHECK "Block all public access"
+   (a warning will appear - check the acknowledgement box)
+   (We are only going to allow public READ on one folder, not the
+   whole bucket - see below)
+5. Click "Create bucket"
+
+6. Set up CORS (so the browser can upload directly to this bucket):
+   - Open the bucket -> "Permissions" tab -> scroll to "Cross-origin
+     resource sharing (CORS)" -> Edit -> paste this:
+
+[
+  {
+    "AllowedHeaders": ["*"],
+    "AllowedMethods": ["GET", "PUT"],
+    "AllowedOrigins": ["*"],
+    "ExposeHeaders": []
+  }
+]
+
+   - Save changes
+   (Once your real website is live, replace "*" in AllowedOrigins with
+   your actual CloudFront URL from Step 9, for better security.)
+
+7. Set up the bucket policy (so uploaded cover images can be viewed
+   by anyone, but ONLY inside the "covers/" folder - nothing else is
+   exposed):
+   - Same "Permissions" tab -> scroll to "Bucket policy" -> Edit -> paste:
+
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublicReadCoverImages",
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::eventrsvp-uploads-yourname/covers/*"
+    }
+  ]
+}
+
+   (replace "eventrsvp-uploads-yourname" with your real bucket name)
+   - Save changes
+
+Note down your bucket name - you'll need it for Lambda's environment
+variables: eventrsvp-uploads-yourname
+
+
+--------------------------------------------------------------------
+STEP 4 - BUILD THE BACKEND CODE LOCALLY (for Lambda upload)
+--------------------------------------------------------------------
+AWS Lambda needs your compiled code + all its dependencies zipped up.
+There's no console button for "build my TypeScript project", so this
+part happens in a terminal on your computer.
+
+1. Make sure the Prisma schema is set up for Lambda's Linux environment
+   (this project already has this fixed in backend/prisma/schema.prisma
+   - it now generates BOTH your local engine AND the Lambda one).
+
+2. Run these commands:
+--------------------------------------------------------------
+cd backend
+npm install
+npx prisma generate
+npm run build
+--------------------------------------------------------------
+   npm run build creates a "dist" folder with compiled JavaScript.
+
+3. Install ONLY production dependencies into a clean copy (removes
+   TypeScript, tsx, and other dev-only tools you don't need at runtime,
+   which keeps the zip smaller):
+--------------------------------------------------------------
+npm ci --omit=dev
+--------------------------------------------------------------
+   (This replaces your node_modules with a production-only copy.
+   If you want your dev tools back afterwards, just run "npm install"
+   again later.)
+
+4. Now zip these items together - SELECT THEM DIRECTLY, not the
+   "backend" folder itself (this is the #1 mistake people make -
+   the zip's top level must contain "dist" and "node_modules"
+   directly, not a folder containing them):
+
+     dist/
+     node_modules/
+     package.json
+
+   On Windows: select all three in File Explorer -> right-click ->
+   "Send to" -> "Compressed (zipped) folder". Name it lambda.zip
+
+5. Check the zip file size. It will likely be 30-80 MB because of
+   the AWS SDK and Prisma's engine binary.
+     - If it's UNDER 50 MB: you can upload it directly in the Lambda
+       console (Step 6).
+     - If it's OVER 50 MB: you'll upload it to S3 first, then point
+       Lambda at that S3 file (also covered in Step 6).
+
+
+--------------------------------------------------------------------
+STEP 5 - CREATE AN IAM ROLE FOR LAMBDA (permissions)
+--------------------------------------------------------------------
+1. AWS Console -> search "IAM" -> "Roles" -> "Create role"
+2. Trusted entity type: "AWS service"
+3. Use case: "Lambda"
+4. Click Next
+5. Attach these permission policies (search and check each):
+     - AWSLambdaBasicExecutionRole   (lets Lambda write logs to CloudWatch)
+6. Click Next -> Role name: eventrsvp-lambda-role -> Create role
+
+7. Now add DynamoDB + S3 permissions (a custom inline policy):
+   - Open the role you just created -> "Add permissions" -> "Create inline policy"
+   - Click the "JSON" tab and paste this (replace ACCOUNT_ID, REGION,
+     and bucket name with your real values):
+
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:BatchGetItem"],
+      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/eventrsvp-event-views"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject"],
+      "Resource": "arn:aws:s3:::eventrsvp-uploads-yourname/*"
+    }
+  ]
+}
+
+   - Click "Next" -> Policy name: eventrsvp-lambda-permissions -> Create policy
+
+(To find your ACCOUNT_ID: click your account name top-right in the
+AWS Console, it's shown there. REGION is whatever you picked, e.g. us-east-1)
+
+
+--------------------------------------------------------------------
+STEP 6 - CREATE THE LAMBDA FUNCTION
+--------------------------------------------------------------------
+1. AWS Console -> search "Lambda" -> "Create function"
+2. Choose "Author from scratch"
+3. Function name: eventrsvp-api
+4. Runtime: Node.js 20.x
+5. Architecture: x86_64
+6. Under "Permissions" -> "Change default execution role" ->
+   "Use an existing role" -> select "eventrsvp-lambda-role" (from Step 5)
+7. Click "Create function"
+
+8. Upload your code:
+   - Scroll to the "Code" tab -> click "Upload from" -> ".zip file"
+
+   IF your zip is under 50MB:
+     - Choose your lambda.zip directly -> Save
+
+   IF your zip is over 50MB:
+     a. Go to S3 -> create a new small bucket, e.g. eventrsvp-deploy-artifacts
+     b. Upload lambda.zip into it (drag and drop into the console)
+     c. Click the uploaded file -> copy its "S3 URI" (looks like
+        s3://eventrsvp-deploy-artifacts/lambda.zip)
+     d. Back in Lambda -> "Upload from" -> "Amazon S3 location" ->
+        paste that S3 URI -> Save
+
+9. Set the handler:
+   - "Runtime settings" panel (right side, under Code) -> Edit
+   - Handler: dist/lambda.handler
+   - Save
+
+10. Increase timeout and memory (defaults are too small for this app):
+    - "Configuration" tab -> "General configuration" -> Edit
+    - Memory: 512 MB
+    - Timeout: 15 sec
+    - Save
+
+11. Add environment variables:
+    - "Configuration" tab -> "Environment variables" -> Edit -> Add each:
+
+        DATABASE_URL          = mysql://admin:YOUR_PASSWORD@your-rds-endpoint:3306/eventrsvp
+        JWT_SECRET            = (any long random string, 32+ characters)
+        FRONTEND_URL          = http://localhost:3000   (you'll update this in Step 10)
+        VIEWS_TABLE_NAME      = eventrsvp-event-views
+        UPLOADS_BUCKET_NAME   = eventrsvp-uploads-yourname
+        UPLOADS_PUBLIC_BASE_URL = (leave blank for now, fill in after Step 8)
+        RESEND_API_KEY        = (leave blank if you don't have one)
+        EMAIL_FROM            = EventRSVP <onboarding@resend.dev>
+
+    - Save
+
+    NOTE: do NOT add "AWS_REGION" yourself - Lambda sets this
+    automatically and won't let you override it.
+
+12. Test it's alive:
+    - "Test" tab -> Create a new test event (any name, default template
+      is fine) -> click "Test"
+    - Check the execution result / logs - if Prisma or MySQL connection
+      fails, the error will show here (check DATABASE_URL is correct
+      and the RDS security group allows inbound traffic - Step 1).
+
+
+--------------------------------------------------------------------
+STEP 7 - CREATE API GATEWAY (the public URL for your backend)
+--------------------------------------------------------------------
+1. AWS Console -> search "API Gateway" -> "Create API"
+2. Find "HTTP API" -> click "Build"
+3. Add integration: click "Add integration" -> choose "Lambda" ->
+   select your eventrsvp-api function
+4. API name: eventrsvp-api
+5. Click Next
+
+6. Configure routes:
+   You need TWO routes, both pointing at the same Lambda (your Express
+   app handles all the actual routing internally):
+     Method: ANY   Path: /              -> integration: eventrsvp-api
+     Method: ANY   Path: /{proxy+}      -> integration: eventrsvp-api
+   (The API Gateway wizard adds one route automatically - add the
+   second one manually if it's missing. Both must point to the same
+   Lambda function.)
+7. Click Next
+
+8. Configure stages: leave the default stage ("$default") with
+   auto-deploy enabled
+9. Click Next -> Create
+
+10. Enable CORS:
+    - Open your new API -> left menu -> "CORS"
+    - Access-Control-Allow-Origin: http://localhost:3000 (update this
+      in Step 10 once you have your real frontend URL)
+    - Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS
+    - Access-Control-Allow-Headers: Content-Type, Authorization
+    - Save
+
+11. Find your API's invoke URL:
+    - Left menu -> "Stages" -> click "$default"
+    - Copy the "Invoke URL" (looks like:
+      https://abc123xyz.execute-api.us-east-1.amazonaws.com)
+
+12. Test it:
+    Open a browser and go to:  <your-invoke-url>/health
+    You should see: {"status":"ok"}
+
+
+--------------------------------------------------------------------
+STEP 8 - MAKE COVER IMAGES VIEWABLE (CloudFront, optional but recommended)
+--------------------------------------------------------------------
+Step 3 already made the "covers/" folder publicly readable directly
+from S3, so images will already work without this step. This step
+just puts a fast CDN in front of them (recommended for a real site,
+skippable for quick testing).
+
+1. AWS Console -> CloudFront -> "Create distribution"
+2. Origin domain: select your eventrsvp-uploads-yourname bucket
+3. Origin access: "Public" (since Step 3 already made covers/ public)
+4. Leave other settings default
+5. Click "Create distribution" -> wait for status "Deployed" (5-10 min)
+6. Copy the distribution's domain name (e.g. d123abc.cloudfront.net)
+7. Go back to Lambda -> Configuration -> Environment variables -> Edit
+   -> set UPLOADS_PUBLIC_BASE_URL = https://d123abc.cloudfront.net -> Save
+
+
+--------------------------------------------------------------------
+STEP 9 - DEPLOY THE FRONTEND (S3 + CloudFront)
+--------------------------------------------------------------------
+1. Build the frontend locally, pointing at your real API URL from Step 7:
+--------------------------------------------------------------
+cd frontend
+echo NEXT_PUBLIC_API_URL=https://abc123xyz.execute-api.us-east-1.amazonaws.com > .env.production.local
+npm install
+npm run build
+--------------------------------------------------------------
+   This creates a folder: frontend/out (your whole site as plain files)
+
+2. AWS Console -> S3 -> "Create bucket"
+   Bucket name: eventrsvp-frontend-yourname
+   Block Public Access: uncheck "Block all public access", acknowledge
+
+3. Open the bucket -> "Objects" tab -> "Upload" -> "Add folder" ->
+   select the frontend/out folder -> Upload
+   (This uploads everything with the folder structure kept intact -
+   no CLI needed, drag-and-drop works too.)
+
+4. Bucket policy (make all files publicly readable - this is a public
+   website, that's expected):
+   - Permissions tab -> Bucket policy -> Edit -> paste:
+
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublicReadWebsite",
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::eventrsvp-frontend-yourname/*"
+    }
+  ]
+}
+
+   - Save
+
+5. AWS Console -> CloudFront -> "Create distribution"
+6. Origin domain: select your eventrsvp-frontend-yourname bucket
+7. Origin access: "Public"
+8. Default root object: index.html
+9. Scroll down to "Custom error responses" -> click "Add custom error response"
+   add BOTH of these (very important - without this, refreshing any
+   page except the homepage will show an error):
+
+   Error code: 403  ->  Response page path: /index.html  ->  Response code: 200
+   Error code: 404  ->  Response page path: /index.html  ->  Response code: 200
+
+10. Click "Create distribution" -> wait for status "Deployed"
+11. Copy your CloudFront domain - THIS IS YOUR LIVE WEBSITE URL
+    (e.g. https://d456xyz.cloudfront.net)
+
+
+--------------------------------------------------------------------
+STEP 10 - CONNECT FRONTEND AND BACKEND (fix CORS)
+--------------------------------------------------------------------
+Now that you know your real website URL from Step 9, update two places:
+
+1. Lambda -> Configuration -> Environment variables -> Edit
+   -> FRONTEND_URL = https://d456xyz.cloudfront.net -> Save
+
+2. API Gateway -> your API -> CORS ->
+   Access-Control-Allow-Origin = https://d456xyz.cloudfront.net -> Save
+
+Without this, your live website will show CORS errors on every
+signup/login/API call.
+
+
+--------------------------------------------------------------------
+STEP 11 - TEST THE LIVE WEBSITE
+--------------------------------------------------------------------
+1. Open your CloudFront URL from Step 9 in a browser
+2. Sign up for a new account
+3. Create an event with a cover image
+4. Open the event's public link in an incognito window, submit an RSVP
+5. Check the dashboard - the guest should appear
+6. Try the CSV export and "Add to Calendar" buttons
+
+If something breaks:
+  Lambda console -> your function -> "Monitor" tab -> "View CloudWatch
+  logs" - this shows the real backend error message.
+
+
+--------------------------------------------------------------------
+STEP 12 - CLEAN UP (when you're done, to avoid ongoing charges)
+--------------------------------------------------------------------
+PAUSE ONLY (keep everything, stop spending on RDS):
+  RDS console -> select eventrsvp-db -> Actions -> Stop
+  (AWS auto-restarts it after 7 days by itself - restop if needed)
+
+FULL DELETE (console clicks, in this order):
+1. CloudFront -> select each distribution -> Disable -> wait -> Delete
+   (do this for both the uploads and frontend distributions)
+2. API Gateway -> select eventrsvp-api -> Delete
+3. Lambda -> select eventrsvp-api -> Actions -> Delete
+4. IAM -> Roles -> eventrsvp-lambda-role -> Delete
+5. S3 -> empty each bucket first (select all objects -> Delete),
+   then delete the bucket itself (uploads bucket, frontend bucket,
+   and deploy-artifacts bucket if you made one)
+6. DynamoDB -> select eventrsvp-event-views -> Delete table
+7. RDS -> select eventrsvp-db -> Actions -> Delete
+   (uncheck "Create final snapshot" if you don't need it)
+8. Check the Billing dashboard the next day to confirm nothing's left
+
+
+--------------------------------------------------------------------
+QUICK REFERENCE - WHAT YOU BUILT AND WHERE
+--------------------------------------------------------------------
+Amazon RDS      -> MySQL database: eventrsvp-db
+DynamoDB        -> Table: eventrsvp-event-views (page view counts)
+IAM Role        -> eventrsvp-lambda-role (Lambda's permissions)
+AWS Lambda      -> Function: eventrsvp-api (runs your whole backend)
+API Gateway     -> Your backend's public URL
+S3 (uploads)    -> Bucket: eventrsvp-uploads-yourname (cover images)
+S3 (frontend)   -> Bucket: eventrsvp-frontend-yourname (website files)
+CloudFront (x2) -> One for images, one for the website
+
+
+--------------------------------------------------------------------
+COMMON PROBLEMS
+--------------------------------------------------------------------
+PROBLEM: Lambda test fails with a Prisma / "query engine not found" error
+FIX: Your zip has the wrong Prisma engine inside it. Make sure you ran
+     "npx prisma generate" AFTER pulling the latest schema.prisma
+     (which now includes rhel-openssl-3.0.x), then rebuild and re-zip.
+
+PROBLEM: Lambda test fails with a MySQL connection error / timeout
+FIX: Check DATABASE_URL is exactly right, and that the RDS security
+     group (Step 1) allows inbound traffic on port 3306.
+
+PROBLEM: API Gateway returns "Internal Server Error" for every route
+FIX: Double check the Lambda handler is set to "dist/lambda.handler"
+     exactly (Step 6.9), and that both routes ("/" and "/{proxy+}")
+     exist and point to the Lambda (Step 7.6).
+
+PROBLEM: Browser shows a CORS error
+FIX: Check FRONTEND_URL (Lambda env var) AND the API Gateway CORS
+     settings both match your real website URL exactly (Step 10).
+
+PROBLEM: Image uploads but doesn't show on the event page (403 error)
+FIX: Recheck the bucket policy from Step 3 - the Resource must end in
+     "/covers/*" and the bucket name must be spelled exactly right.
+
+PROBLEM: Refreshing any page except the homepage shows a CloudFront error
+FIX: You missed the custom error response setup in Step 9.9
+     (403/404 -> /index.html -> response code 200).
+
+PROBLEM: Zip file upload to Lambda console says "too large"
+FIX: Upload it to S3 first, then choose "Upload from Amazon S3 location"
+     in Lambda instead of uploading the zip directly (Step 6.8).

@@ -1,0 +1,6 @@
+# Each workspace (frontend/, backend/) has its own .gitignore for
+# node_modules, build output, and .env files. This one just covers
+# editor/OS cruft at the repo root.
+.DS_Store
+*.pem
+npm-debug.log*
